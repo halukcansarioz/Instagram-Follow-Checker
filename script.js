@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram Follow Checker Pro Ultimate
 // @namespace    https://github.com/halukcansarioz/Instagram-Follow-Checker
-// @version      10.22
+// @version      10.25
 // @description  Instagram takipçi/takip edilen analizi, geri takip etmeyenler, gizli hesap derin tamamlama, toplu işlem ve mobil tarayıcı uyumlu arayüz.
 // @author       halukcansarioz
 // @match        https://www.instagram.com/*
@@ -17,7 +17,7 @@
 // ==/UserScript==
 
 /**
-- Instagram Follow Checker Pro – Tam Sürüm (v10.22 Pro Ultimate)
+- Instagram Follow Checker Pro – Tam Sürüm (v10.25 Pro Ultimate)
 - Sade, Hızlı & Kararlı Sürüm:
 - - Takip edilen gizli hesaplarda eksik veri sorunu düzeltildi (özel başlıklar, geçersiz order temizliği, çift geçiş + otomatik a-z/0-9 arama tamamlama)
 - - Başka profil tarama (isScanningSelf) hatası düzeltildi
@@ -863,6 +863,8 @@
         state.newFollowers = data.newFollowers || [];
         state.lostFollowing = data.lostFollowing || [];
         state.newFollowing = data.newFollowing || [];
+        state.expectedFollowersCount = typeof data.expectedFollowersCount === 'number' ? data.expectedFollowersCount : null;
+        state.expectedFollowingCount = typeof data.expectedFollowingCount === 'number' ? data.expectedFollowingCount : null;
         return true;
       }
     } catch (_) {}
@@ -882,6 +884,8 @@
         newFollowers: state.newFollowers,
         lostFollowing: state.lostFollowing,
         newFollowing: state.newFollowing,
+        expectedFollowersCount: state.expectedFollowersCount,
+        expectedFollowingCount: state.expectedFollowingCount,
       };
       safeSetItem(STORAGE_LAST_SCAN, JSON.stringify(payload));
       updateCacheInfoUI();
@@ -1225,19 +1229,22 @@
         }
       }
 
-      // 2) Başlık (header) metninden doğrudan okuma ("446 takipçi", "580 takip" / "446 followers", "580 following")
+      // 2) Profil alanı (main / header / section) metninden doğrudan okuma ("444 takipçi", "577 takip")
       if (followerCount == null || followingCount == null) {
-        const headerEl = document.querySelector('main header') || document.querySelector('header');
-        if (headerEl && !headerEl.closest(`#${EXISTING_ID}`)) {
-          const headerText = (headerEl.innerText || headerEl.textContent || '').replace(/\s+/g, ' ');
+        const containers = Array.from(document.querySelectorAll('main header, main section, main, header')).filter(
+          (el) => el && !el.closest(`#${EXISTING_ID}`)
+        );
+        for (const el of containers) {
+          const textSample = (el.innerText || el.textContent || '').slice(0, 2500).replace(/\s+/g, ' ');
           if (followerCount == null) {
-            const mFlw = headerText.match(/([\d.,]+(?:\s*(?:b|bin|k|m|mn|milyon))?)\s*(?:takipçi|followers?)\b/i);
+            const mFlw = textSample.match(/([\d.,]+(?:\s*(?:b|bin|k|m|mn|milyon))?)\s*(?:takipçi|followers?)(?![a-zA-ZçğıöşüÇĞİÖŞÜ])/i);
             if (mFlw) followerCount = parseFormattedCount(mFlw[1]);
           }
           if (followingCount == null) {
-            const mFlwing = headerText.match(/([\d.,]+(?:\s*(?:b|bin|k|m|mn|milyon))?)\s*(?:takip(?!çi)|following)\b/i);
+            const mFlwing = textSample.match(/([\d.,]+(?:\s*(?:b|bin|k|m|mn|milyon))?)\s*(?:takip(?!çi)|following)(?![a-zA-ZçğıöşüÇĞİÖŞÜ])/i);
             if (mFlwing) followingCount = parseFormattedCount(mFlwing[1]);
           }
+          if (followerCount != null && followingCount != null) break;
         }
       }
 
@@ -1681,6 +1688,11 @@
         if (Array.isArray(g?.users)) out.push(...g.users);
       }
     }
+    if (Array.isArray(data?.sections)) {
+      for (const s of data.sections) {
+        if (Array.isArray(s?.users)) out.push(...s.users);
+      }
+    }
     return out;
   }
 
@@ -1845,7 +1857,7 @@
     let totalAdded = 0;
     const visited = new Set();
 
-    while (page < 4) {
+    while (page < 8) {
       if (state.lastRateLimitError || state.abortController?.signal.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
@@ -1920,7 +1932,7 @@
 
       for (const r of results) {
         recoveredTotal += r.added;
-        if (r.matched >= 18 && /^[a-z0-9]$/.test(r.q)) {
+        if (r.matched >= 16 && /^[a-z0-9_.]$/.test(r.q)) {
           saturatedPrefixes.push(r.q);
         }
       }
@@ -2018,7 +2030,207 @@
     return Array.from(sharedMap.values());
   }
 
-  // Akıllı Veri Çekme Motoru (REST -> İkincil REST -> GraphQL -> 1/2-Harfli Derin Arama Tamamlama)
+
+  // 4. YÖNTEM (Kendi Hesabında): Instagram'ın "İnceleme İçin İşaretlenen (Flagged)" Takipçileri
+  async function fetchReviewFollowersIfSelf(sharedMap, seenUsernames, onPageUpdate) {
+    try {
+      const url = 'https://www.instagram.com/api/v1/friendships/review_followers/?count=50';
+      const res = await fetchWithRetry(url, { _softRateLimit: true }, 0);
+      if (!res || !res.ok) return 0;
+      const data = await safeParseJson(res);
+      const users = extractUsersFromRestPayload(data);
+      let added = 0;
+      for (const u of users) {
+        if (addUserToMap(u, sharedMap, seenUsernames)) added++;
+      }
+      if (added > 0 && typeof onPageUpdate === 'function') {
+        onPageUpdate(Array.from(sharedMap.values()));
+      }
+      return added;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  // 5. YÖNTEM: Instagram'ın Kendi Takipçi / Takip Penceresini (DOM) Otomatik Kaydırarak Eksikleri Tamamlama
+  async function scrapeMissingFromInstagramDialog(targetUsername, listType, expectedTotal, sharedMap, seenUsernames, onPageUpdate) {
+    if (!targetUsername) return 0;
+    if ((getDefaultUsername() || '').toLowerCase() !== targetUsername.toLowerCase()) return 0;
+
+    const label = listType === 'followers' ? 'Takipçiler' : 'Takip Edilenler';
+    const pathSuffix = listType === 'followers' ? '/followers' : '/following';
+    let triggerLink = Array.from(document.querySelectorAll('header a[href], main a[href], a[href]')).find((a) => {
+      if (a.closest(`#${EXISTING_ID}`)) return false;
+      const href = (a.getAttribute('href') || '').split('?')[0].replace(/\/+$/, '').toLowerCase();
+      return href.endsWith(pathSuffix);
+    });
+    if (!triggerLink) {
+      const labelRgx = listType === 'followers' ? /(?:takipçi|followers?)/i : /(?:takip(?!çi)|following)/i;
+      triggerLink = Array.from(document.querySelectorAll('main a, main button, main [role="button"], header a, header [role="button"]')).find((el) => {
+        if (el.closest(`#${EXISTING_ID}`)) return false;
+        const txt = (el.innerText || el.textContent || '').trim();
+        return /\d/.test(txt) && labelRgx.test(txt) && txt.length < 40;
+      });
+    }
+    if (!triggerLink) return 0;
+
+    addLog(`🧲 ${label} hâlâ eksik (${sharedMap.size}/${expectedTotal}). Instagram'ın kendi penceresi (DOM) otomatik kaydırılarak son eksikler taranıyor...`, 'info');
+    updateStatus(`🧲 ${label}: Instagram penceresinden son eksikler tamamlanıyor (${sharedMap.size}/${expectedTotal})...`);
+
+    const reservedPaths = new Set(['explore', 'direct', 'reels', 'reel', 'stories', 'accounts', 'p', 'tv', 'legal', 'about', 'saved', 'archive', 'settings', 'followers', 'following']);
+    let addedTotal = 0;
+    let openedHere = false;
+    let dialog = null;
+
+    try {
+      triggerLink.click();
+      openedHere = true;
+
+      for (let w = 0; w < 20; w++) {
+        await sleep(250);
+        dialog = Array.from(document.querySelectorAll('div[role="dialog"]')).find((d) => !d.closest(`#${EXISTING_ID}`));
+        if (dialog) break;
+      }
+      if (!dialog) return 0;
+
+      await sleep(700);
+
+      const findScrollContainer = (dlg) => {
+        const divs = Array.from(dlg.querySelectorAll('div'));
+        let best = null;
+        let bestDiff = 0;
+        for (const el of divs) {
+          const style = window.getComputedStyle(el);
+          const ovY = style.overflowY;
+          if ((ovY === 'auto' || ovY === 'scroll') && el.scrollHeight > el.clientHeight + 20) {
+            const diff = el.scrollHeight - el.clientHeight;
+            if (diff > bestDiff) {
+              bestDiff = diff;
+              best = el;
+            }
+          }
+        }
+        return best || dlg;
+      };
+
+      const findSuggestedHeading = (dlg) => {
+        const headings = Array.from(dlg.querySelectorAll('h4, h3, span, div'));
+        return headings.find((el) => {
+          if (el.children.length > 0) return false;
+          const t = (el.textContent || '').trim().toLowerCase();
+          return t === 'senin için önerilenler' || t === 'suggested for you' || t === 'önerilenler';
+        }) || null;
+      };
+
+      const extractDialogUsers = (dlg) => {
+        let foundNew = 0;
+        const suggestedEl = findSuggestedHeading(dlg);
+        const anchors = Array.from(dlg.querySelectorAll('a[href^="/"]'));
+        for (const a of anchors) {
+          if (suggestedEl && (suggestedEl.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+            continue;
+          }
+          const href = (a.getAttribute('href') || '').split('?')[0];
+          const parts = href.split('/').filter(Boolean);
+          if (parts.length !== 1) continue;
+          const uname = parts[0].trim();
+          const unameLow = uname.toLowerCase();
+          if (!uname || reservedPaths.has(unameLow) || unameLow === targetUsername.toLowerCase()) continue;
+          if (seenUsernames.has(unameLow)) continue;
+
+          const row = a.closest('div[style], li') || a.parentElement?.parentElement?.parentElement;
+          const img = row?.querySelector('img[src]');
+          const spans = row ? Array.from(row.querySelectorAll('span')).map((s) => (s.textContent || '').trim()).filter(Boolean) : [];
+          const fullName = spans.find((t) => t.toLowerCase() !== unameLow && !/^(takip|follow|çıkar|remove|istek|requested)/i.test(t)) || '';
+
+          const syntheticId = `dom_${unameLow}`;
+          if (
+            addUserToMap(
+              {
+                id: syntheticId,
+                username: uname,
+                full_name: fullName,
+                profile_pic_url: img?.getAttribute('src') || '',
+                is_verified: Boolean(row?.querySelector('svg[aria-label*="Doğrulanmış"], svg[aria-label*="Verified"]')),
+                is_private: false,
+              },
+              sharedMap,
+              seenUsernames
+            )
+          ) {
+            foundNew++;
+          }
+        }
+        return foundNew;
+      };
+
+      let stagnantRounds = 0;
+      let lastScrollHeight = 0;
+
+      for (let step = 0; step < 140; step++) {
+        if (state.abortController?.signal.aborted) break;
+        const scroller = findScrollContainer(dialog);
+        const newlyFound = extractDialogUsers(dialog);
+        if (newlyFound > 0) {
+          addedTotal += newlyFound;
+          stagnantRounds = 0;
+          if (typeof onPageUpdate === 'function') {
+            onPageUpdate(Array.from(sharedMap.values()));
+          }
+          updateStatus(`🧲 ${label} (DOM Pencere): ${sharedMap.size}/${expectedTotal} (+${addedTotal})`);
+        }
+        if (typeof expectedTotal === 'number' && expectedTotal > 0 && sharedMap.size >= expectedTotal) {
+          break;
+        }
+
+        const prevTop = scroller.scrollTop;
+        scroller.scrollTop = scroller.scrollHeight;
+        await sleep(650);
+
+        const newH = scroller.scrollHeight;
+        if (newH === lastScrollHeight && scroller.scrollTop === prevTop) {
+          stagnantRounds++;
+          if (stagnantRounds >= 7) break;
+        } else {
+          lastScrollHeight = newH;
+          stagnantRounds = 0;
+        }
+      }
+
+      if (addedTotal > 0) {
+        addLog(`✅ Instagram penceresinden (DOM) +${addedTotal} eksik ${label.toLowerCase()} daha kurtarıldı! (Toplam: ${sharedMap.size}/${expectedTotal})`, 'success');
+      } else {
+        addLog(`ℹ️ Instagram'ın kendi ${label.toLowerCase()} penceresinin sonuna inildi; ek görünür hesap yok (kalan ${Math.max(0, expectedTotal - sharedMap.size)} hesap dondurulmuş/kısıtlanmış veya sizi engellemiş olabilir).`, 'info');
+      }
+    } catch (err) {
+      addLog(`⚠️ DOM pencere taraması uyarısı: ${err.message}`, 'warn');
+    } finally {
+      if (openedHere && dialog) {
+        const closeBtn =
+          dialog.querySelector('button svg[aria-label*="Kapat"], button svg[aria-label*="Close"]')?.closest('button') ||
+          dialog.querySelector('div[role="button"] svg[aria-label*="Kapat"], div[role="button"] svg[aria-label*="Close"]')?.closest('div[role="button"]');
+        if (closeBtn) {
+          closeBtn.click();
+        } else {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          if (/\/(followers|following)\/?$/i.test(window.location.pathname)) {
+            try {
+              window.history.back();
+            } catch (_) {}
+          }
+        }
+        for (let c = 0; c < 8; c++) {
+          await sleep(200);
+          const stillOpen = Array.from(document.querySelectorAll('div[role="dialog"]')).some((d) => !d.closest(`#${EXISTING_ID}`));
+          if (!stillOpen) break;
+        }
+      }
+    }
+
+    return addedTotal;
+  }
+
+  // Akıllı Veri Çekme Motoru (REST -> İkincil REST -> GraphQL -> 1/2-Harfli Derin Arama -> DOM Pencere Tamamlama)
   async function fetchFriendshipList(targetUserId, listType, countHint, startProgress, endProgress, onPageUpdate, options = {}) {
     const sharedMap = new Map();
     const seenUsernames = new Set();
@@ -2157,6 +2369,35 @@
         if (err.name === 'AbortError') throw err;
         addLog(`⚠️ Arama tamamlaması sırasında uyarı: ${err.message}`, 'warn');
       }
+    }
+
+    // 4.5 Geçiş (Kendi hesabında): İncelemeye alınmış (flagged) takipçileri kontrol et
+    const expAfterSweep = getExp();
+    if (!state.lastRateLimitError && isSelf && listType === 'followers' && typeof expAfterSweep === 'number' && sharedMap.size < expAfterSweep) {
+      const flaggedAdded = await fetchReviewFollowersIfSelf(sharedMap, seenUsernames, onPageUpdate);
+      if (flaggedAdded > 0) {
+        addLog(`✅ İnceleme kutusundan (Flagged) +${flaggedAdded} takipçi eklendi.`, 'success');
+      }
+    }
+
+    // 5. Geçiş: Hâlâ eksik varsa (veya beklenen sayı bilinmiyorsa) ve açık sayfa hedef profilse Instagram'ın kendi penceresini (DOM) kaydırarak son eksikleri topla
+    const expBeforeDom = getExp();
+    const needsDomPass =
+      expBeforeDom == null || (typeof expBeforeDom === 'number' && expBeforeDom > 0 && sharedMap.size < expBeforeDom);
+    if (
+      !state.lastRateLimitError &&
+      !state.abortController?.signal.aborted &&
+      needsDomPass &&
+      options.targetUsername
+    ) {
+      await scrapeMissingFromInstagramDialog(
+        options.targetUsername,
+        listType,
+        expBeforeDom,
+        sharedMap,
+        seenUsernames,
+        onPageUpdate
+      );
     }
 
     return Array.from(sharedMap.values());
@@ -2458,11 +2699,16 @@
       const allSnapshots = raw ? JSON.parse(raw) : {};
       const prev = allSnapshots[userId];
 
+      const hasUser = (idSet, nameSet, u) =>
+        idSet.has(String(u.id)) || (u.username && nameSet.has(String(u.username).toLowerCase()));
+
       if (prev && Array.isArray(prev.followers)) {
         const currentIds = new Set(currentFollowers.map((u) => String(u.id)));
+        const currentNames = new Set(currentFollowers.map((u) => String(u.username || '').toLowerCase()).filter(Boolean));
         const prevIds = new Set(prev.followers.map((u) => String(u.id)));
-        state.lostFollowers = prev.followers.filter((u) => !currentIds.has(String(u.id)));
-        state.newFollowers = currentFollowers.filter((u) => !prevIds.has(String(u.id)));
+        const prevNames = new Set(prev.followers.map((u) => String(u.username || '').toLowerCase()).filter(Boolean));
+        state.lostFollowers = prev.followers.filter((u) => !hasUser(currentIds, currentNames, u));
+        state.newFollowers = currentFollowers.filter((u) => !hasUser(prevIds, prevNames, u));
       } else {
         state.lostFollowers = [];
         state.newFollowers = [];
@@ -2470,9 +2716,11 @@
 
       if (prev && Array.isArray(prev.following) && Array.isArray(currentFollowing)) {
         const curFlwingIds = new Set(currentFollowing.map((u) => String(u.id)));
+        const curFlwingNames = new Set(currentFollowing.map((u) => String(u.username || '').toLowerCase()).filter(Boolean));
         const prevFlwingIds = new Set(prev.following.map((u) => String(u.id)));
-        state.lostFollowing = prev.following.filter((u) => !curFlwingIds.has(String(u.id)));
-        state.newFollowing = currentFollowing.filter((u) => !prevFlwingIds.has(String(u.id)));
+        const prevFlwingNames = new Set(prev.following.map((u) => String(u.username || '').toLowerCase()).filter(Boolean));
+        state.lostFollowing = prev.following.filter((u) => !hasUser(curFlwingIds, curFlwingNames, u));
+        state.newFollowing = currentFollowing.filter((u) => !hasUser(prevFlwingIds, prevFlwingNames, u));
       } else {
         state.lostFollowing = [];
         state.newFollowing = [];
@@ -2703,11 +2951,14 @@
     overlay.innerHTML = `
       <div id="igfc-changelog-modal" class="igfc-submodal-card">
         <div class="igfc-submodal-header">
-          <h3>🚀 Sürüm Geçmişi (v10.22 Pro Ultimate)</h3>
+          <h3>🚀 Sürüm Geçmişi (v10.25 Pro Ultimate)</h3>
           <button id="igfc-changelog-close-btn" class="igfc-win-btn close" title="Kapat">✕</button>
         </div>
         <div class="igfc-submodal-body">
           <ul class="igfc-changelog-list">
+            <li><strong>v10.25 Pro:</strong> Tam kod denetimi sonrası 3 hata giderildi: <code>data.sections</code> kullanıcı ayrıştırması eklendi, 5. Geçiş DOM penceresinde 'Önerilenler' filtresi + pencere kapanma doğrulaması (history.back yedeği) eklendi ve snapshot/karşılaştırma eşleştirmesi hem ID hem kullanıcı adına göre düzeltildi.</li>
+            <li><strong>v10.24 Pro:</strong> Profil sayaçlarının (<code>444 takipçi / 577 takip</code>) yeni Instagram düzeninde okunamaması ve bu yüzden 5. Geçiş DOM pencere taramasının atlanması düzeltildi; beklenen sayılar önbelleğe kaydediliyor, DOM pencere kaydırma bekleme süresi ve buton yakalama güçlendirildi.</li>
+            <li><strong>v10.23 Pro:</strong> Kalan son 1–5 eksik kişiyi de yakalamak için <strong>5. Geçiş: Otomatik Instagram Pencere (DOM) Kaydırma Tamamlaması</strong> eklendi, <code>_</code> ve <code>.</code> ile başlayan hesaplar 2-harfli derin aramaya dahil edildi, arama sayfalama sınırı 8'e çıkarıldı ve kendi hesabında incelemeye alınan (flagged) takipçiler yedeği eklendi.</li>
             <li><strong>v10.22 Pro:</strong> Takip edilenlerdeki değişiklik takibi eklendi: artık taramalar arasında ve Karşılaştır aracında <strong>Takipten Çıkardıkları</strong> (<code>lostFollowing</code>) ve <strong>Yeni Takip Ettikleri</strong> (<code>newFollowing</code>) otomatik olarak tespit edilip ayrı sekmelerde gösteriliyor.</li>
             <li><strong>v10.21 Pro:</strong> Beklenen takipçi/takip sayısı bilindiğinde son 1–5 eksik kişiyi de yakalamak için derin arama limiti 300'e, boş seri eşiği 75'e çıkarıldı (hedef sayıya ulaşıldığı milisaniyede anında durur).</li>
             <li><strong>v10.20 Pro:</strong> Harici Python köprüsü kaldırıldı; tek <code>.js</code> dosyası içinde Web 429 algılandığında otomatik uyarı verip doğrudan <strong>📱 Mobil Mod</strong>'a (Tampermonkey'de <code>i.instagram.com</code> CORS-free mobil uç noktası, konsolda Mobil Web + GraphQL yedeği) geçen tek parça yapıya geçildi.</li>
@@ -2993,17 +3244,23 @@
         showToast('Geçerli bir takipçi listesi bulunamadı!', 'error');
         return;
       }
+      const hasU = (idSet, nameSet, u) =>
+        idSet.has(String(u.id)) || (u.username && nameSet.has(String(u.username).toLowerCase()));
       const currentIds = new Set(state.followers.map((u) => String(u.id)));
+      const currentNames = new Set(state.followers.map((u) => String(u.username || '').toLowerCase()).filter(Boolean));
       const oldIds = new Set(oldFollowers.map((u) => String(u.id)));
+      const oldNames = new Set(oldFollowers.map((u) => String(u.username || '').toLowerCase()).filter(Boolean));
 
-      state.lostFollowers = oldFollowers.filter((u) => !currentIds.has(String(u.id)));
-      state.newFollowers = state.followers.filter((u) => !oldIds.has(String(u.id)));
+      state.lostFollowers = oldFollowers.filter((u) => !hasU(currentIds, currentNames, u));
+      state.newFollowers = state.followers.filter((u) => !hasU(oldIds, oldNames, u));
 
       if (Array.isArray(oldFollowing)) {
         const curFlwingIds = new Set(state.following.map((u) => String(u.id)));
+        const curFlwingNames = new Set(state.following.map((u) => String(u.username || '').toLowerCase()).filter(Boolean));
         const oldFlwingIds = new Set(oldFollowing.map((u) => String(u.id)));
-        state.lostFollowing = oldFollowing.filter((u) => !curFlwingIds.has(String(u.id)));
-        state.newFollowing = state.following.filter((u) => !oldFlwingIds.has(String(u.id)));
+        const oldFlwingNames = new Set(oldFollowing.map((u) => String(u.username || '').toLowerCase()).filter(Boolean));
+        state.lostFollowing = oldFollowing.filter((u) => !hasU(curFlwingIds, curFlwingNames, u));
+        state.newFollowing = state.following.filter((u) => !hasU(oldFlwingIds, oldFlwingNames, u));
       }
 
       updateStatsUI();
@@ -3149,7 +3406,7 @@
     '// ==UserScript==',
     '// @name         Instagram Follow Checker Pro Ultimate',
     '// @namespace    https://github.com/halukcansarioz/Instagram-Follow-Checker',
-    '// @version      10.22',
+    '// @version      10.25',
     '// @description  Instagram takipçi/takip edilen analizi, geri takip etmeyenler, gizli hesap derin tamamlama, toplu işlem ve mobil tarayıcı uyumlu arayüz.',
     '// @author       halukcansarioz',
     '// @match        https://www.instagram.com/*',
@@ -4164,7 +4421,7 @@
           <div class="igfc-header-top">
             <div class="igfc-title">
               <span>📸 IG Follow Checker</span>
-              <button id="igfc-changelog-btn" class="igfc-badge" title="Sürüm Geçmişi ve Yenilikler">v10.22 Pro</button>
+              <button id="igfc-changelog-btn" class="igfc-badge" title="Sürüm Geçmişi ve Yenilikler">v10.25 Pro</button>
               <button id="igfc-apimode-badge" class="igfc-quota-pill igfc-hide-on-min" style="cursor:pointer;" title="Web / Mobil Web modu">💻 Web Mod</button>
               <span id="igfc-quota-badge" class="igfc-quota-pill igfc-hide-on-min">Günlük Kota: 0/150</span>
               <span id="igfc-cache-info" class="igfc-cache-info igfc-hide-on-min" style="font-size:11.5px;color:var(--text-secondary);"></span>
@@ -5326,7 +5583,7 @@
         }
       };
 
-      const fetchOpts = { isScanningSelf, isPrivate: isPrivateTarget };
+      const fetchOpts = { isScanningSelf, isPrivate: isPrivateTarget, targetUsername };
 
       const followers = await fetchFriendshipList(
         targetUserId,
